@@ -7,12 +7,18 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 
 	"github.com/dannywolfmx/go-tts/player"
 	"github.com/hajimehoshi/go-mp3"
 	"github.com/hajimehoshi/oto/v2"
 )
+
+// maxTextLength is the maximum text length the Google translate tts endpoint
+// accepts in a single request (counted in UTF-16 code units). Longer texts get
+// a 400 response.
+const maxTextLength = 200
 
 var queue = make(chan *player.Native)
 var actualPlaying *player.Native
@@ -70,21 +76,101 @@ func (t *TTS) Continue() {
 }
 
 func getVoiceText(text, lang string, ctx *oto.Context) (oto.Player, error) {
-	buff, err := getSpeech(text, lang)
+	reader, err := getVoiceReader(text, lang)
 	if err != nil {
-		return nil, fmt.Errorf("error reading voice: %s", err)
+		return nil, err
 	}
 
-	reader := bytes.NewReader(buff)
+	return ctx.NewPlayer(reader), nil
+}
 
-	// Decode file
-	decoder, err := mp3.NewDecoder(reader)
+// getVoiceReader returns the decoded audio of text. Texts longer than
+// maxTextLength are requested in chunks and the decoded chunks are played
+// one after the other.
+func getVoiceReader(text, lang string) (io.Reader, error) {
+	chunks := splitText(text, maxTextLength)
+	readers := make([]io.Reader, 0, len(chunks))
 
-	if err != nil {
-		return nil, fmt.Errorf("mp3.NewDecoder failed: %s", err)
+	for _, chunk := range chunks {
+		buff, err := getSpeech(chunk, lang)
+		if err != nil {
+			return nil, fmt.Errorf("error reading voice: %s", err)
+		}
+
+		// Decode file
+		decoder, err := mp3.NewDecoder(bytes.NewReader(buff))
+		if err != nil {
+			return nil, fmt.Errorf("mp3.NewDecoder failed: %s", err)
+		}
+
+		readers = append(readers, decoder)
 	}
 
-	return ctx.NewPlayer(decoder), nil
+	return io.MultiReader(readers...), nil
+}
+
+// splitText splits text in chunks of at most size characters, cutting between
+// words. A word longer than size is cut in pieces of size characters.
+func splitText(text string, size int) []string {
+	if textLength(text) <= size {
+		return []string{text}
+	}
+
+	var chunks []string
+	chunk, chunkLen := "", 0
+
+	for _, word := range strings.Fields(text) {
+		wordLen := textLength(word)
+
+		if chunkLen > 0 && chunkLen+1+wordLen <= size {
+			chunk += " " + word
+			chunkLen += 1 + wordLen
+			continue
+		}
+
+		if chunkLen > 0 {
+			chunks = append(chunks, chunk)
+		}
+
+		for wordLen > size {
+			cut, cutLen := 0, 0
+			for i, r := range word {
+				if cutLen+runeLength(r) > size {
+					cut = i
+					break
+				}
+				cutLen += runeLength(r)
+			}
+
+			chunks = append(chunks, word[:cut])
+			word, wordLen = word[cut:], wordLen-cutLen
+		}
+
+		chunk, chunkLen = word, wordLen
+	}
+
+	if chunkLen > 0 {
+		chunks = append(chunks, chunk)
+	}
+
+	return chunks
+}
+
+// textLength returns the length of text as the tts server counts it: in UTF-16
+// code units, so characters like emojis count as 2.
+func textLength(text string) int {
+	n := 0
+	for _, r := range text {
+		n += runeLength(r)
+	}
+	return n
+}
+
+func runeLength(r rune) int {
+	if r >= 0x10000 {
+		return 2
+	}
+	return 1
 }
 
 func (t *TTS) Next() {
@@ -146,5 +232,10 @@ func getSpeech(text, lang string) ([]byte, error) {
 	}
 
 	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("tts server returned %s", resp.Status)
+	}
+
 	return io.ReadAll(resp.Body)
 }
